@@ -291,11 +291,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const BIN_ID  = '69ecfe97856a68218970bce3';
-const API_KEY = '$2a$10$ajy7b9.qp0.O..FUreJsFO1JnJ2irOrMrR1/cxJiyHvicc1XmeXE6';
-const BASE    = 'https://api.jsonbin.io/v3/b/' + BIN_ID;
-const RH      = { 'X-Master-Key': API_KEY };
-const WH      = { 'Content-Type': 'application/json', 'X-Master-Key': API_KEY };
+const WORKER_URL = 'https://padel-worker.64wz9ktdyh.workers.dev';
 
 const TIMES = [];
 for (let h = 7; h <= 22; h++) {
@@ -455,13 +451,6 @@ document.addEventListener('click', e => {
     popup.style.display = 'none';
   }
 });
-function pruneOldSlots(slots) {
-  const cutoff = Date.now() - 2 * 24 * 60 * 60 * 1000; // 2 days ago
-  return slots.filter(s => {
-    const slotDate = new Date(s.date + 'T23:59:59').getTime();
-    return slotDate >= cutoff;
-  });
-}
 
 (function bootForm() {
   const s = document.getElementById('inp-start');
@@ -512,14 +501,9 @@ function upd() {
 
 async function fetchSlots() {
   try {
-    const r = await fetch(BASE + '/latest', { headers: RH });
-    const data = await r.json();
-    let slots = (data.record && Array.isArray(data.record.slots) ? data.record.slots : (Array.isArray(data.record) ? data.record : []));
-    const pruned = pruneOldSlots(slots);
-    if (pruned.length < slots.length) {
-      await saveSlots(pruned);
-      slots = pruned;
-    }
+    const r = await fetch(WORKER_URL + '/slots');
+    if (!r.ok) throw new Error(r.status);
+    const slots = await r.json();
     render(slots);
     const lu = document.getElementById('last-update');
     if (lu) lu.textContent = 'Aktualisiert ' + new Date().toLocaleTimeString('de-DE', {hour:'2-digit',minute:'2-digit'});
@@ -529,9 +513,7 @@ async function fetchSlots() {
   }
 }
 
-async function saveSlots(slots) {
-  await fetch(BASE, { method: 'PUT', headers: WH, body: JSON.stringify({ slots }) });
-}
+// saveSlots entfällt – wird durch Worker-Endpunkte ersetzt
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -586,11 +568,13 @@ async function addSlot() {
   const btn = document.getElementById('btn-add');
   btn.disabled = true; btn.textContent = 'Wird gespeichert …';
   try {
-    const r = await fetch(BASE + '/latest', { headers: RH });
-    const data = await r.json();
-    const slots = (data.record && Array.isArray(data.record.slots) ? data.record.slots : (Array.isArray(data.record) ? data.record : []));
-    const now = Date.now(); slots.unshift({ id: now, place, date, start, dur, maxPlayers, by: name, players: [name], done: false, createdAt: now, updatedAt: now });
-    await saveSlots(slots);
+    const now = Date.now();
+    const r = await fetch(WORKER_URL + '/slots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: now, place, date, start, dur, maxPlayers, by: name, createdAt: now, updatedAt: now }),
+    });
+    if (!r.ok) throw new Error(r.status);
     document.getElementById('inp-name').value  = '';
     document.getElementById('inp-place').value = '';
     document.querySelectorAll('#place-padelhaus,#place-tiotio').forEach(b => b.classList.remove('on'));
@@ -624,21 +608,24 @@ async function join(id) {
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; }
   if (card) { card.style.opacity = '0.4'; card.style.pointerEvents = 'none'; }
   try {
-    const r = await fetch(BASE + '/latest', { headers: RH });
-    const data = await r.json();
-    const slots = (data.record && Array.isArray(data.record.slots) ? data.record.slots : (Array.isArray(data.record) ? data.record : []));
+    const r = await fetch(WORKER_URL + '/slots/' + id + '/join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    if (r.status === 409) {
+      const err = await r.json();
+      toast(err.error === 'Schon dabei' ? 'Schon dabei!' : 'Runde voll!');
+      inp.disabled = false; if (btn) { btn.disabled = false; btn.innerHTML = 'Zusagen'; }
+      if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; }
+      return;
+    }
+    if (!r.ok) throw new Error(r.status);
+    const slots = await r.json();
     const s = slots.find(x => x.id === id);
-    if (!s) return;
-    const mp = s.maxPlayers || 4;
-    if (s.players.includes(name)) { toast('Schon dabei!'); inp.disabled = false; if (btn) { btn.disabled = false; btn.innerHTML = 'Zusagen'; } if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
-    if (s.players.length >= mp)   { toast('Runde voll!');  inp.disabled = false; if (btn) { btn.disabled = false; btn.innerHTML = 'Zusagen'; } if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
-    s.players.push(name);
-    if (s.players.length === mp) s.done = true;
-    s.updatedAt = Date.now();
-    await saveSlots(slots);
     inp.value = '';
-    toast(s.done ? '🎉 Runde komplett!' : 'Zugesagt!');
-    await fetchSlots();
+    toast(s && s.done ? '🎉 Runde komplett!' : 'Zugesagt!');
+    render(slots);
   } catch(e) { toast('Fehler'); inp.disabled = false; if (btn) { btn.disabled = false; btn.innerHTML = 'Zusagen'; } if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } }
 }
 
@@ -647,17 +634,13 @@ async function leave(id, name) {
   const card = document.querySelector(`[onclick*="leave(${id},"]`)?.closest('.card');
   if (card) { card.style.opacity = '0.4'; card.style.pointerEvents = 'none'; }
   try {
-    const r = await fetch(BASE + '/latest', { headers: RH });
-    const data = await r.json();
-    const slots = (data.record && Array.isArray(data.record.slots) ? data.record.slots : (Array.isArray(data.record) ? data.record : []));
-    const s = slots.find(x => x.id === id);
-    if (!s) return;
-    s.players = s.players.filter(p => p !== name);
-    s.done = false;
-    s.updatedAt = Date.now();
-    await saveSlots(slots);
+    const r = await fetch(WORKER_URL + '/slots/' + id + '/players/' + encodeURIComponent(name), {
+      method: 'DELETE',
+    });
+    if (!r.ok) throw new Error(r.status);
+    const slots = await r.json();
     toast('Abgesagt');
-    await fetchSlots();
+    render(slots);
   } catch(e) { toast('Fehler'); if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } }
 }
 
@@ -668,12 +651,11 @@ async function del(id) {
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-dark"></span>'; }
   if (card) { card.style.opacity = '0.4'; card.style.pointerEvents = 'none'; }
   try {
-    const r = await fetch(BASE + '/latest', { headers: RH });
-    const data = await r.json();
-    const slots = ((data.record && Array.isArray(data.record.slots) ? data.record.slots : (Array.isArray(data.record) ? data.record : []))).filter(x => x.id !== id);
-    await saveSlots(slots);
+    const r = await fetch(WORKER_URL + '/slots/' + id, { method: 'DELETE' });
+    if (!r.ok) throw new Error(r.status);
+    const slots = await r.json();
     toast('Termin gelöscht');
-    await fetchSlots();
+    render(slots);
   } catch(e) {
     toast('Fehler');
     if (btn) { btn.disabled = false; btn.innerHTML = 'löschen'; }
